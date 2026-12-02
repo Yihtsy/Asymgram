@@ -814,6 +814,207 @@ def restore_ud_function_dependents(
     working_items = data if in_place else [_copy_tokenlist(sentence) for sentence in data]
     return [restore_sentence(sentence) for sentence in working_items]
 
+
+def _collapsed_prep_piece(form: str) -> str:
+    """Convert one adposition form into a safe dependency-label component."""
+    value = str(form).strip().lower()
+    value = re.sub(r"\s+", "_", value)
+    value = value.replace(":", "_")
+    return value or "prep"
+
+
+def _replace_basic_deprel_in_deps(token: Token, old_deprel: str, new_deprel: str, head: int) -> None:
+    """Replace the matching enhanced edge without changing DEPS ordering."""
+    deps = token.get("deps")
+    if not isinstance(deps, list):
+        return
+    token["deps"] = [
+        (new_deprel if relation == old_deprel and dep_head == head else relation, dep_head)
+        for relation, dep_head in deps
+    ]
+
+
+def _case_group(
+    id2token: dict[int, Token],
+    case_token: Token,
+    on_unsupported: str,
+) -> set[int] | None:
+    """Return a case token plus its fixed/flat multiword-adposition dependents."""
+    group = {case_token["id"]}
+    changed = True
+    while changed:
+        changed = False
+        for token in id2token.values():
+            if token["id"] in group or token.get("head") not in group:
+                continue
+            if _base_deprel(token.get("deprel")) not in {"fixed", "flat"}:
+                if on_unsupported == "error":
+                    raise ValueError(
+                        f"Cannot collapse preposition {case_token['id']}: "
+                        f"it has a non-fixed dependent {token['id']}."
+                    )
+                return None
+            group.add(token["id"])
+            changed = True
+    return group
+
+
+def collapse_prepositional_phrases(
+    data,
+    mode: str = "retain",
+    dependent_deprels: tuple[str, ...] = ("obl", "nmod"),
+    case_deprels: tuple[str, ...] = ("case",),
+    case_upos: tuple[str, ...] | None = ("ADP", "PART"),
+    deprel_template: str = "{base}:{prep}",
+    on_unsupported: str = "skip",
+    in_place: bool = False,
+):
+    """
+    Collapse UD adpositions into the relation of their nominal complement.
+
+    ``mode="retain"`` keeps the adposition token and changes an edge such as
+    ``head -> noun (obl)`` to ``head -> noun (obl:in)`` while retaining
+    ``noun -> in (case)``.  The token sequence can therefore still be
+    linearized as the original sentence.
+
+    ``mode="remove"`` additionally removes the adposition token (and a
+    ``fixed``/``flat`` multiword-adposition chain), matching the classic
+    Stanford collapsed-dependency idea.  The removed forms are recorded on
+    the complement as ``CollapsedPreposition`` in MISC.  This mode is
+    intentionally not claimed to be lossless.
+
+    ``deprel_template`` may use ``{base}``, ``{relation}``, and ``{prep}``.
+    The default produces UD-style labels such as ``obl:in``.  A template such
+    as ``prep_{prep}`` can reproduce a Stanford-like relation spelling.
+
+    The operation is conservative: only selected ``obl``/``nmod`` dependents
+    with a direct ``case`` child are candidates.  Unsupported dependents of a
+    multiword adposition are skipped by default and raise when
+    ``on_unsupported="error"``.
+    """
+    if mode not in {"retain", "remove"}:
+        raise ValueError("mode must be 'retain' or 'remove'.")
+    if on_unsupported not in {"skip", "error"}:
+        raise ValueError("on_unsupported must be 'skip' or 'error'.")
+    if not isinstance(deprel_template, str) or not deprel_template:
+        raise ValueError("deprel_template must be a non-empty string.")
+
+    target_bases = {_base_deprel(label) for label in dependent_deprels}
+    case_bases = {_base_deprel(label) for label in case_deprels}
+
+    def transform_sentence(sentence: TokenList) -> TokenList:
+        working = sentence if in_place else _copy_tokenlist(sentence)
+        processed_retain: set[int] = set()
+
+        while True:
+            id2token = {
+                token["id"]: token
+                for token in working
+                if isinstance(token.get("id"), int)
+            }
+            candidate = None
+            for lexical_id in sorted(id2token):
+                lexical = id2token[lexical_id]
+                if mode == "retain" and lexical_id in processed_retain:
+                    continue
+                if lexical.get("head") == 0 or _base_deprel(lexical.get("deprel")) not in target_bases:
+                    continue
+                case_children = [
+                    token
+                    for token in id2token.values()
+                    if token.get("head") == lexical_id
+                    and _base_deprel(token.get("deprel")) in case_bases
+                    and (case_upos is None or token.get("upos") in set(case_upos))
+                ]
+                if not case_children:
+                    continue
+
+                groups = []
+                for case_token in sorted(case_children, key=lambda token: token["id"]):
+                    group = _case_group(id2token, case_token, on_unsupported)
+                    if group is None:
+                        continue
+                    groups.append(group)
+                if not groups:
+                    continue
+                case_ids = set().union(*groups)
+                case_tokens = [id2token[token_id] for token_id in sorted(case_ids)]
+                candidate = (lexical_id, case_ids, case_tokens)
+                break
+
+            if candidate is None:
+                break
+
+            lexical_id, case_ids, case_tokens = candidate
+            lexical = next(token for token in working if token.get("id") == lexical_id)
+            old_deprel = lexical.get("deprel")
+            old_head = lexical.get("head")
+            prep_forms = [
+                str(token.get("form"))
+                for token in case_tokens
+                if token.get("form") not in (None, "_")
+            ]
+            prep_label = "_".join(_collapsed_prep_piece(form) for form in prep_forms)
+            try:
+                new_deprel = deprel_template.format(
+                    base=_base_deprel(old_deprel),
+                    relation=old_deprel,
+                    prep=prep_label,
+                )
+            except (KeyError, ValueError) as exc:
+                raise ValueError(
+                    "deprel_template may only use {base}, {relation}, and {prep}."
+                ) from exc
+            if not new_deprel:
+                raise ValueError("deprel_template produced an empty dependency relation.")
+
+            lexical["deprel"] = new_deprel
+            if isinstance(old_head, int):
+                _replace_basic_deprel_in_deps(lexical, old_deprel, new_deprel, old_head)
+
+            if mode == "remove":
+                misc = _ensure_misc_dict(lexical)
+                misc.setdefault("CollapsedPreposition", _encode_orig_forms(prep_forms))
+                working = _remove_token_ids(
+                    working,
+                    case_ids,
+                    in_place=False,
+                    require_no_external_dependents=True,
+                )
+            else:
+                processed_retain.add(lexical_id)
+
+        if in_place:
+            return _replace_tokenlist_contents(sentence, working)
+        return working
+
+    if isinstance(data, TokenList):
+        return transform_sentence(data)
+    if isinstance(data, SentenceList):
+        working_sentences = data if in_place else _copy_sentencelist(data)
+        for index, sentence in enumerate(working_sentences):
+            working_sentences[index] = transform_sentence(sentence)
+        if in_place:
+            return data
+        return SentenceList(list(working_sentences), deepcopy(working_sentences.metadata))
+    if isinstance(data, SentenceLists):
+        working_lists = data if in_place else _copy_sentencelists(data)
+        for list_index, sentences in enumerate(working_lists):
+            for sentence_index, sentence in enumerate(sentences):
+                sentences[sentence_index] = transform_sentence(sentence)
+            working_lists[list_index] = SentenceList(list(sentences), deepcopy(sentences.metadata))
+        if in_place:
+            return data
+        return SentenceLists(list(working_lists))
+
+    working_items = data if in_place else [_copy_tokenlist(sentence) for sentence in data]
+    return [transform_sentence(sentence) for sentence in working_items]
+
+
+def collapse_prepositions(data, **kwargs):
+    """Alias for :func:`collapse_prepositional_phrases`."""
+    return collapse_prepositional_phrases(data, **kwargs)
+
 def is_subtree(tokenlist: TokenList, start_id: int, end_id: int) -> bool:
     """
     Check if tokens from start_id to end_id (inclusive) form a connected dependency subtree.

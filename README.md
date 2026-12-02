@@ -214,6 +214,19 @@ las = ag.las(gold_sentences, predicted_sentences)
 
 ## Conversion And Postprocessing
 
+Complete `FEATS`, `MISC`, and `DEPS` columns, or selected `FEATS` and `MISC` attributes, can be detached to a JSON sidecar and restored later:
+
+```python
+slim, sidecar = ag.detach_features(
+    "treebank.conllu", columns=["DEPS"], feats=["Tense"], misc=["TimeStart"]
+)
+restored = ag.attach_features(slim, sidecar)
+```
+
+These file-based functions create new files without overwriting existing files. `DEPS` is detached only as a complete column; restoration rejects a nonempty `DEPS` column rather than mixing enhanced graphs. It validates sidecar identity, sentence order and IDs, token IDs and forms, and attribute conflicts before writing. Tokenization and sentence boundaries must remain unchanged. Duplicate MISC attribute names are currently unsupported when MISC is selected. Sidecars created by older versions remain restorable.
+
+Known limitation: when `DEPS` is detached from a sentence containing empty nodes, those nodes remain in the resulting file with empty `DEPS`. Such a file does not meet the UD requirement that empty nodes have non-empty `DEPS`; keep and restore the sidecar before validating or exchanging it as standard UD.
+
 ```python
 import asymgram as ag
 
@@ -237,7 +250,7 @@ If you use `asymgram` in academic work, cite the software version you used:
   author = {Yih, Tsy},
   title = {Asymgram},
   year = {2026},
-  version = {0.2.5},
+  version = {0.2.9},
   url = {https://github.com/Yihtsy/Asymgram},
   note = {Python package}
 }

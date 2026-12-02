@@ -1,3 +1,10 @@
+# asymgram 0.2.9
+
+- Added `detach_features()` and `attach_features()` to move selected `FEATS` and `MISC` attributes or complete columns, including `DEPS`, to a JSON sidecar and restore them later. The original CoNLL-U file is retained and output files are not overwritten.
+- Added sidecar identity, sentence order, token ID and form, and attribute conflict checks. Tokenization and sentence boundaries must remain unchanged between detachment and restoration.
+- `DEPS` is handled as a complete enhanced graph layer. Known limitation: detaching `DEPS` leaves empty nodes with empty `DEPS`, which does not satisfy the UD empty-node requirement until restored.
+- Added dependency phrase, clause, and coordination unit extraction and statistics, preposition collapsing, and a fix for PDF diagnostic reports.
+
 # asymgram 0.2.5
 
 - Converted `tree_manipulation` from a single module into a package while preserving top-level `asymgram` function imports.

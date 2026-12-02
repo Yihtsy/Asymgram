@@ -27,6 +27,8 @@ from ._core import (
     postprocess_stanza_depparse,
     convert_ud_function_dependents,
     restore_ud_function_dependents,
+    collapse_prepositional_phrases,
+    collapse_prepositions,
 )
 from .postprocessing import (
     available_postprocess_profiles,
@@ -68,6 +70,8 @@ __all__ = [
     "postprocess_stanza_depparse",
     "convert_ud_function_dependents",
     "restore_ud_function_dependents",
+    "collapse_prepositional_phrases",
+    "collapse_prepositions",
     "available_postprocess_profiles",
     "apply_postprocess_profile",
     "diagnose_zh_stanza_candidates",

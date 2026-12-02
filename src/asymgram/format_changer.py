@@ -1,6 +1,8 @@
+import json
 import os
 import re
 import shutil
+import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from .conllu import (
@@ -18,6 +20,281 @@ from .conllu import (
     parse_incr,
 )
 from typing import Generator
+
+
+_SIDECAR_PREFIX = "# asymgram_feature_sidecar = "
+_SIDECAR_ID_PREFIX = "# asymgram_feature_sidecar_id = "
+_SIDECAR_FEATS_PREFIX = "# asymgram_detached_feats = "
+_SIDECAR_MISC_PREFIX = "# asymgram_detached_misc = "
+_SIDECAR_DEPS_PREFIX = "# asymgram_detached_deps = "
+_SIDECAR_HEADERS = (_SIDECAR_PREFIX, _SIDECAR_ID_PREFIX, _SIDECAR_FEATS_PREFIX, _SIDECAR_MISC_PREFIX, _SIDECAR_DEPS_PREFIX)
+
+
+def _sidecar_names(names, column):
+    if names is None:
+        return []
+    if isinstance(names, str):
+        raise TypeError(f"{column} must be a sequence of field names, not a string")
+    result = list(names)
+    if any(not isinstance(name, str) or not name or any(c in name for c in "|=\t\r\n,") for name in result):
+        raise ValueError(f"Invalid {column} field name")
+    if len(set(result)) != len(result):
+        raise ValueError(f"Duplicate {column} field name")
+    return result
+
+
+def _sidecar_attributes(value, column):
+    if value == "_":
+        return {}
+    result = {}
+    for item in value.split("|"):
+        key, separator, val = item.partition("=")
+        if not key or key in result or (separator and not val) or (column == "FEATS" and not separator):
+            raise ValueError(f"Invalid or duplicate {column} attribute: {item!r}")
+        result[key] = val if separator else None
+    return result
+
+
+def _sidecar_column(attributes):
+    return "|".join(key if value is None else f"{key}={value}" for key, value in attributes.items()) or "_"
+
+
+def _sidecar_deps(value):
+    if value == "_":
+        return []
+    result = []
+    for edge in value.split("|"):
+        head, separator, relation = edge.partition(":")
+        if not separator or not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.[1-9][0-9]*)?", head) or not re.fullmatch(r"[^\s|:]+(?::[^\s|:]+)*", relation):
+            raise ValueError(f"Invalid DEPS edge: {edge!r}")
+        if edge in result:
+            raise ValueError(f"Duplicate DEPS edge: {edge!r}")
+        result.append(edge)
+    return result
+
+
+def _sidecar_dep_sort_key(edge):
+    head = edge.partition(":")[0]
+    integer, dot, fraction = head.partition(".")
+    return int(integer), int(fraction) if dot else 0
+
+
+def _sidecar_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key in feature sidecar: {key!r}")
+        result[key] = value
+    return result
+
+
+def _sidecar_rows(text):
+    lines = text.splitlines(keepends=True)
+    sentences = []
+    current = None
+    pending_sent_id = None
+    for index, line in enumerate(lines):
+        content = line.rstrip("\r\n")
+        if not content.strip():
+            current = None
+            pending_sent_id = None
+        elif content.startswith("#"):
+            match = re.match(r"#\s*sent_id\s*=\s*(.*)$", content)
+            if match:
+                if current is not None:
+                    raise ValueError("sent_id must precede token rows")
+                pending_sent_id = match.group(1)
+        else:
+            columns = content.split("\t")
+            if len(columns) != 10:
+                raise ValueError(f"Line {index + 1} must contain exactly 10 CoNLL-U columns")
+            if not re.fullmatch(r"(?:[1-9][0-9]*|[1-9][0-9]*-[1-9][0-9]*|(?:0|[1-9][0-9]*)\.[1-9][0-9]*)", columns[0]):
+                raise ValueError(f"Invalid token ID on line {index + 1}: {columns[0]!r}")
+            if current is None:
+                current = {"sent_id": pending_sent_id, "tokens": []}
+                sentences.append(current)
+            if any(token["id"] == columns[0] for token in current["tokens"]):
+                raise ValueError(f"Duplicate token ID in sentence {len(sentences)}: {columns[0]}")
+            current["tokens"].append({"id": columns[0], "form": columns[1], "line": index, "columns": columns})
+    if not sentences:
+        raise ValueError("Input contains no CoNLL-U sentences")
+    return lines, sentences
+
+
+def _write_new_files(files):
+    paths = [Path(path).resolve() for path, _ in files]
+    if len(set(paths)) != len(paths):
+        raise ValueError("Input and output paths must be distinct")
+    for path in paths:
+        if path.exists():
+            raise FileExistsError(f"Output already exists: {path}")
+        if not path.parent.is_dir():
+            raise FileNotFoundError(f"Output directory does not exist: {path.parent}")
+    created = []
+    try:
+        for path, (_, content) in zip(paths, files):
+            with path.open("x", encoding="utf-8", newline="") as stream:
+                created.append(path)
+                stream.write(content)
+    except Exception:
+        for path in created:
+            path.unlink(missing_ok=True)
+        raise
+    return paths
+
+
+def detach_features(input_path, *, columns=None, feats=None, misc=None, output_path=None, sidecar_path=None):
+    """Detach complete FEATS, MISC or DEPS columns, or selected attributes.
+
+    ``columns`` selects complete columns; ``feats`` and ``misc`` select exact
+    attribute names. DEPS is detached only as a complete column. A complete
+    FEATS or MISC column selection takes precedence over individual names.
+    Return (detached_conllu_path, sidecar_path). Existing files are never overwritten.
+    """
+    source = Path(input_path).resolve()
+    if source.suffix.lower() != ".conllu":
+        raise ValueError("Input must be a .conllu file")
+    feats = _sidecar_names(feats, "FEATS")
+    misc = _sidecar_names(misc, "MISC")
+    if isinstance(columns, str):
+        raise TypeError("columns must be a sequence of column names, not a string")
+    whole_columns = [] if columns is None else list(columns)
+    if any(not isinstance(name, str) or name.upper() not in {"FEATS", "MISC", "DEPS"} for name in whole_columns):
+        raise ValueError("columns may contain only FEATS, MISC, and DEPS")
+    whole_columns = [name.upper() for name in whole_columns]
+    if len(whole_columns) != len(set(whole_columns)):
+        raise ValueError("Duplicate column name")
+    if not whole_columns and not feats and not misc:
+        raise ValueError("Select at least one FEATS, MISC, or DEPS field")
+    output = Path(output_path).resolve() if output_path is not None else source.with_name(source.stem + ".detached.conllu")
+    sidecar = Path(sidecar_path).resolve() if sidecar_path is not None else source.with_name(source.stem + ".features.json")
+    if output.suffix.lower() != ".conllu" or sidecar.suffix.lower() != ".json":
+        raise ValueError("Output must be .conllu and sidecar must be .json")
+    if source in {output, sidecar}:
+        raise ValueError("Outputs must differ from the input file")
+    text = source.read_text(encoding="utf-8")
+    lines, sentences = _sidecar_rows(text)
+    if any(line.startswith(_SIDECAR_HEADERS) for line in lines):
+        raise ValueError("Input already references a feature sidecar")
+    sidecar_id = uuid.uuid4().hex
+    snapshots = []
+    for sentence in sentences:
+        snapshot = {"sent_id": sentence["sent_id"], "tokens": []}
+        for token in sentence["tokens"]:
+            columns = token["columns"]
+            saved = {"id": token["id"], "form": token["form"], "feats": {}, "misc": {}, "deps": [], "order": {}}
+            for index, name, selection in ((5, "feats", feats), (9, "misc", misc)):
+                if name.upper() not in whole_columns and not selection:
+                    continue
+                attributes = _sidecar_attributes(columns[index], name.upper())
+                saved["order"][name] = list(attributes)
+                for key in list(attributes) if name.upper() in whole_columns else selection:
+                    if key in attributes:
+                        saved[name][key] = attributes.pop(key)
+                columns[index] = _sidecar_column(attributes)
+            if "DEPS" in whole_columns:
+                edges = _sidecar_deps(columns[8])
+                saved["order"]["deps"] = list(edges)
+                saved["deps"] = edges
+                columns[8] = "_"
+            lines[token["line"]] = "\t".join(columns) + ("\n" if lines[token["line"]].endswith("\n") else "")
+            snapshot["tokens"].append(saved)
+        snapshots.append(snapshot)
+    relative_sidecar = os.path.relpath(sidecar, output.parent).replace(os.sep, "/")
+    headers = (f"{_SIDECAR_PREFIX}{relative_sidecar}\n{_SIDECAR_ID_PREFIX}{sidecar_id}\n"
+               f"{_SIDECAR_FEATS_PREFIX}{'*' if 'FEATS' in whole_columns else ','.join(feats) or '_'}\n"
+               f"{_SIDECAR_MISC_PREFIX}{'*' if 'MISC' in whole_columns else ','.join(misc) or '_'}\n"
+               f"{_SIDECAR_DEPS_PREFIX}{'*' if 'DEPS' in whole_columns else '_'}\n")
+    payload = {"format": "asymgram-feature-sidecar", "version": 2, "sidecar_id": sidecar_id,
+               "source_file": source.name, "detached_file": output.name,
+               "selected": {"columns": whole_columns, "feats": feats, "misc": misc, "deps": []}, "sentences": snapshots}
+    paths = _write_new_files([(output, headers + "".join(lines)), (sidecar, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")])
+    return tuple(paths)
+
+
+def attach_features(input_path, sidecar_path, *, output_path=None):
+    """Restore a JSON sidecar after validating all identities and conflicts.
+
+    Return the new CoNLL-U path. Existing files are never overwritten.
+    """
+    source = Path(input_path).resolve()
+    sidecar = Path(sidecar_path).resolve()
+    output = Path(output_path).resolve() if output_path is not None else source.with_name(source.stem + ".restored.conllu")
+    if source.suffix.lower() != ".conllu" or sidecar.suffix.lower() != ".json" or output.suffix.lower() != ".conllu":
+        raise ValueError("Input and output must be .conllu and sidecar must be .json")
+    if output in {source, sidecar}:
+        raise ValueError("Output must differ from both inputs")
+    payload = json.loads(sidecar.read_text(encoding="utf-8"), object_pairs_hook=_sidecar_json_object)
+    if not isinstance(payload, dict) or payload.get("format") != "asymgram-feature-sidecar" or payload.get("version") not in (1, 2):
+        raise ValueError("Unsupported feature sidecar format")
+    selected = payload.get("selected")
+    if not isinstance(selected, dict):
+        raise ValueError("Invalid sidecar selection")
+    version = payload["version"]
+    selected_columns = selected.get("columns", [])
+    if not isinstance(selected_columns, list) or any(name not in ("FEATS", "MISC", "DEPS") for name in selected_columns):
+        raise ValueError("Invalid sidecar column selection")
+    text = source.read_text(encoding="utf-8")
+    lines, sentences = _sidecar_rows(text)
+    ids = [line.rstrip("\r\n")[len(_SIDECAR_ID_PREFIX):] for line in lines if line.startswith(_SIDECAR_ID_PREFIX)]
+    if len(ids) != 1 or ids[0] != payload.get("sidecar_id"):
+        raise ValueError("Feature sidecar identity does not match the CoNLL-U file")
+    snapshots = payload.get("sentences")
+    if not isinstance(snapshots, list) or len(sentences) != len(snapshots):
+        raise ValueError("Sentence count does not match sidecar")
+    for sentence_index, (sentence, snapshot) in enumerate(zip(sentences, snapshots), 1):
+        if not isinstance(snapshot, dict) or sentence["sent_id"] != snapshot.get("sent_id"):
+            raise ValueError(f"Sentence ID mismatch at sentence {sentence_index}")
+        tokens = snapshot.get("tokens")
+        if not isinstance(tokens, list) or len(tokens) != len(sentence["tokens"]):
+            raise ValueError(f"Token count mismatch at sentence {sentence_index}")
+        for token, saved in zip(sentence["tokens"], tokens):
+            if not isinstance(saved, dict) or (token["id"], token["form"]) != (saved.get("id"), saved.get("form")):
+                raise ValueError(f"Token identity mismatch at sentence {sentence_index}")
+            columns = token["columns"]
+            for index, name in ((5, "feats"), (9, "misc")):
+                if version == 2 and name.upper() not in selected_columns and not selected.get(name):
+                    continue
+                attributes = _sidecar_attributes(columns[index], name.upper())
+                additions = saved.get(name)
+                if not isinstance(additions, dict):
+                    raise ValueError(f"Invalid sidecar {name} at sentence {sentence_index}")
+                _sidecar_names(additions.keys(), name.upper())
+                for key, value in additions.items():
+                    if key in attributes:
+                        raise ValueError(f"Conflicting {name.upper()} field {key!r} at sentence {sentence_index}, token {token['id']}")
+                    if (value is None and name == "feats") or (value is not None and (not isinstance(value, str) or not value or any(c in value for c in "|\t\r\n"))):
+                        raise ValueError(f"Invalid sidecar {name} value for {key!r}")
+                    attributes[key] = value
+                order_map = saved.get("order")
+                order = order_map.get(name) if isinstance(order_map, dict) else None
+                if not isinstance(order, list) or any(not isinstance(key, str) for key in order) or len(set(order)) != len(order):
+                    raise ValueError(f"Invalid sidecar {name} order at sentence {sentence_index}")
+                attributes = {key: attributes[key] for key in order if key in attributes} | {
+                    key: value for key, value in attributes.items() if key not in order
+                }
+                columns[index] = _sidecar_column(attributes)
+            if version == 2 and ("DEPS" in selected_columns or selected.get("deps")):
+                edges = _sidecar_deps(columns[8])
+                if "DEPS" in selected_columns and edges:
+                    raise ValueError(f"Conflicting DEPS column at sentence {sentence_index}, token {token['id']}: expected an empty column")
+                additions = saved.get("deps")
+                order = saved.get("order", {}).get("deps")
+                if not isinstance(additions, list) or not isinstance(order, list) or any(not isinstance(edge, str) for edge in additions + order):
+                    raise ValueError(f"Invalid sidecar DEPS at sentence {sentence_index}")
+                if len(set(additions)) != len(additions) or len(set(order)) != len(order):
+                    raise ValueError(f"Duplicate sidecar DEPS edge at sentence {sentence_index}")
+                for edge in additions:
+                    if _sidecar_deps(edge) != [edge]:
+                        raise ValueError(f"Invalid sidecar DEPS edge: {edge!r}")
+                    if edge in edges:
+                        raise ValueError(f"Conflicting DEPS edge {edge!r} at sentence {sentence_index}, token {token['id']}")
+                    edges.append(edge)
+                edges = [edge for edge in order if edge in edges] + [edge for edge in edges if edge not in order]
+                columns[8] = "|".join(sorted(edges, key=_sidecar_dep_sort_key)) or "_"
+            lines[token["line"]] = "\t".join(columns) + ("\n" if lines[token["line"]].endswith("\n") else "")
+    restored = "".join(line for line in lines if not line.startswith(_SIDECAR_HEADERS))
+    return _write_new_files([(output, restored)])[0]
 
 XML_CORPUS_PROFILES = {
     "generic": {

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from html import escape
 from pathlib import Path
 import re
 from typing import Any, Iterable, Iterator
@@ -963,6 +964,7 @@ def _write_pdf_report(markdown_text: str, output_path: Path) -> None:
         if not line.strip():
             story.append(Spacer(1, 6))
             continue
+        line = escape(line.replace("<br>", " ; "))
         if line.startswith("# "):
             story.append(Paragraph(line[2:], styles["Title"]))
         elif line.startswith("## "):
@@ -970,9 +972,9 @@ def _write_pdf_report(markdown_text: str, output_path: Path) -> None:
         elif line.startswith("### "):
             story.append(Paragraph(line[4:], styles["Heading3"]))
         elif line.startswith("|"):
-            story.append(Paragraph(_markdown_escape(line), styles["Code"]))
+            story.append(Paragraph(line, styles["Code"]))
         else:
-            story.append(Paragraph(_markdown_escape(line), styles["BodyText"]))
+            story.append(Paragraph(line, styles["BodyText"]))
     doc.build(story)
 
 

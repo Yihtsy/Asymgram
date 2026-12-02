@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "asymgram"
-version = "0.2.5"
+version = "0.2.9"
 description = "Utilities for CoNLL-U dependency tree objects, manipulation, evaluation, and error checking."
 license = "MIT"
 readme = "README.md"
